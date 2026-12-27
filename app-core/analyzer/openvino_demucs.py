@@ -1,8 +1,10 @@
 """Run Demucs' network through OpenVINO on a discrete Intel GPU."""
 
+import json
 import os
 import shutil
 import tempfile
+import urllib.request
 
 import numpy as np
 import torch
@@ -36,6 +38,24 @@ class _Core(torch.nn.Module):
             for name in ("_spec", "_magnitude", "_mask", "_ispec"):
                 delattr(model, name)
         return freq[0], time
+
+
+# Ollama models below this fit on the card next to Demucs, which needs about 3.4 GB.
+OLLAMA_MAX_BYTES = 1 << 30
+
+
+def _ollama_needs_gpu() -> bool:
+    """Whether Ollama (``OLLAMA_URL``) has a large model on the card, or can't tell."""
+    url = os.environ.get("OLLAMA_URL")
+    if not url:
+        return False
+    try:
+        with urllib.request.urlopen(url.rstrip("/") + "/api/ps", timeout=3) as response:
+            models = json.load(response)["models"] or []
+        return sum(model["size_vram"] for model in models) > OLLAMA_MAX_BYTES
+    except Exception as e:
+        print(f"[nightingale:LOG] Ollama did not answer ({e})", flush=True)
+        return True
 
 
 def _discrete_intel_gpu(core) -> str | None:
@@ -94,6 +114,9 @@ def accelerate(bag) -> None:
         device = _discrete_intel_gpu(core)
         if device is None:
             return
+        if _ollama_needs_gpu():
+            print("[nightingale:LOG] Ollama uses the graphics card, separating on the CPU", flush=True)
+            return
         (model,) = bag.models
         model.eval()
         samples = int(model.segment * model.samplerate)
@@ -111,6 +134,10 @@ def accelerate(bag) -> None:
     def forward(mix):
         nonlocal network
         if network is None or mix.shape[-1] != samples:
+            return run_on_cpu(mix)
+        if _ollama_needs_gpu():
+            print("[nightingale:LOG] Ollama needs the graphics card, continuing on the CPU", flush=True)
+            network = None
             return run_on_cpu(mix)
         z = model._spec(mix)
         try:
